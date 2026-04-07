@@ -756,3 +756,620 @@ class BFT20(RT22Radio):
     _fileid = [b"P330h33",
                b"P32073" + b"\xF8\xFF",
                ]
+
+
+# =============================================================================
+# WLN KD-C1Plus
+# Reverse engineered from serial captures and OEM CPS save files.
+# Protocol and memory map differ significantly from the RT22 family:
+#   - Different magic/handshake, 8-byte blocks, no per-block read ACK
+#   - DCS: 16-bit LE hex-BCD with polarity in MSB bit6
+#   - CTCSS: 16-bit LE BCD (freq * 10), not raw integer
+#   - Channel flags inline (not separate skip-flag array)
+#   - Global settings at 0x03C0 (not 0x012F)
+# =============================================================================
+
+KDC1PLUS_MEM_FORMAT = """
+#seekto 0x0010;
+struct {
+    lbcd rxfreq[4];
+    lbcd txfreq[4];
+    ul16 rx_tone;
+    ul16 tx_tone;
+    u8 speccode:1,
+       nocompander:1,
+       noscramble:1,
+       noscan:1,
+       highpower:1,
+       narrow:1,
+       unknown1:1,
+       nobusylock:1;
+    u8 shadowfreq[3];
+} memory[16];
+
+#seekto 0x03C0;
+struct {
+    u8 unknown_hi:1,
+       scanmode:1,
+       unknown_mid:1,
+       unknown_lo:1,
+       voice:2,
+       batterysave:1,
+       vox:1;
+    u8 squelch;
+    u8 sidekey2;
+    u8 tot;
+    u8 voxlevel;
+    u8 unknown2[2];
+    u8 voxdelay;
+} settings;
+"""
+
+KDC1PLUS_POWER_LEVELS = [
+    chirp_common.PowerLevel("Low",  watts=2.00),
+    chirp_common.PowerLevel("High", watts=5.00),
+]
+
+KDC1PLUS_TOT_LIST = ["Off"] + ["%d seconds" % x for x in range(30, 330, 30)]
+KDC1PLUS_VOICE_LIST = ["Off", "Chinese", "English"]
+KDC1PLUS_SIDEKEY2_LIST = ["Off", "Scan", "Emergency Alarm", "Display Battery"]
+KDC1PLUS_VOXDELAY_LIST = ["0.5", "1.0", "1.5", "2.0", "2.5", "3.0"]
+KDC1PLUS_SCANMODE_LIST = ["Carrier", "Time"]
+
+
+def _kdc1plus_clamp(value, minimum, maximum):
+    return max(minimum, min(int(value), maximum))
+
+
+def _kdc1plus_list_setting(options, current_index, setting_name):
+    if 0 <= int(current_index) < len(options):
+        idx = int(current_index)
+    else:
+        LOG.warning("KD-C1Plus: %s index %r out of range, using default",
+                    setting_name, current_index)
+        idx = 0
+    return RadioSettingValueList(options, current_index=idx)
+
+
+def _kdc1plus_enter_programming_mode(radio):
+    serial = radio.pipe
+    magic = b"\x029COGRAM"
+
+    exito = False
+    for i in range(5):
+        serial.write(magic)
+        ack = serial.read(1)
+        if ack == CMD_ACK:
+            exito = True
+            break
+        LOG.debug("KD-C1Plus: attempt %d failed, retrying" % i)
+
+    if not exito:
+        raise errors.RadioError(
+            "Radio did not enter programming mode after 5 attempts.\n"
+            "Check cable and power cycle the radio.")
+
+    serial.write(b"\x02")
+    ident = serial.read(8)
+
+    if not ident:
+        raise errors.RadioError("No ident response from radio")
+
+    if not any(fid in ident for fid in radio._fileid):
+        LOG.debug("KD-C1Plus: unexpected ident: %s" % util.hexprint(ident))
+        raise errors.RadioError(
+            "Radio identification failed.\n"
+            "Confirm this is a WLN KD-C1Plus.")
+
+    serial.write(CMD_ACK)
+    ack = serial.read(1)
+    if ack != CMD_ACK:
+        raise errors.RadioError(
+            "Radio refused programming mode (post-ident ACK failed)")
+
+    serial.write(b"\x05")
+    init = serial.read(6)
+    if len(init) != 6:
+        raise errors.RadioError("Radio init sequence failed")
+
+    serial.write(CMD_ACK)
+    ack = serial.read(1)
+    if ack != CMD_ACK:
+        raise errors.RadioError(
+            "Radio refused programming mode (post-init ACK failed)")
+
+    return ident
+
+
+def _kdc1plus_exit_programming_mode(radio):
+    try:
+        radio.pipe.write(b"b")
+    except Exception:
+        raise errors.RadioError("Failed to exit programming mode")
+
+
+def _kdc1plus_read_block(radio, block_addr, block_size):
+    serial = radio.pipe
+    cmd = struct.pack(">cHB", b"R", block_addr, block_size)
+
+    LOG.debug("KD-C1Plus: reading block 0x%04x" % block_addr)
+
+    try:
+        serial.write(cmd)
+        response = serial.read(4 + block_size)
+    except Exception:
+        _kdc1plus_exit_programming_mode(radio)
+        raise errors.RadioError(
+            "Failed to read block at 0x%04x" % block_addr)
+
+    if len(response) != 4 + block_size:
+        _kdc1plus_exit_programming_mode(radio)
+        raise errors.RadioError(
+            "Short read at block 0x%04x (got %d of %d bytes)" % (
+                block_addr, len(response), 4 + block_size))
+
+    if response[:4] != b"W" + cmd[1:]:
+        _kdc1plus_exit_programming_mode(radio)
+        raise errors.RadioError(
+            "Bad response header at block 0x%04x" % block_addr)
+
+    # KD-C1Plus does not use per-block read ACKs
+    return response[4:]
+
+
+def _kdc1plus_write_block(radio, block_addr, block_size):
+    serial = radio.pipe
+    cmd = struct.pack(">cHB", b"W", block_addr, block_size)
+    data = radio.get_mmap()[block_addr:block_addr + block_size]
+
+    LOG.debug("KD-C1Plus: writing block 0x%04x" % block_addr)
+    LOG.debug(util.hexprint(cmd + bytes(data)))
+
+    try:
+        serial.write(cmd + bytes(data))
+        ack = serial.read(1)
+    except Exception:
+        _kdc1plus_exit_programming_mode(radio)
+        raise errors.RadioError(
+            "Failed to write block at 0x%04x" % block_addr)
+
+    if ack != CMD_ACK:
+        _kdc1plus_exit_programming_mode(radio)
+        raise errors.RadioError(
+            "No ACK for write at block 0x%04x" % block_addr)
+
+
+def _kdc1plus_do_download(radio):
+    _kdc1plus_enter_programming_mode(radio)
+
+    data = b""
+    status = chirp_common.Status()
+    status.msg = "Cloning from radio"
+    status.cur = 0
+    status.max = radio._memsize
+
+    try:
+        for addr in range(0, radio._memsize, radio._block_size):
+            block = _kdc1plus_read_block(radio, addr, radio._block_size)
+            data += block
+            status.cur = addr + radio._block_size
+            radio.status_fn(status)
+    finally:
+        _kdc1plus_exit_programming_mode(radio)
+
+    return memmap.MemoryMapBytes(data)
+
+
+def _kdc1plus_do_upload(radio):
+    _kdc1plus_enter_programming_mode(radio)
+
+    status = chirp_common.Status()
+    status.msg = "Uploading to radio"
+    status.cur = 0
+    status.max = radio._memsize
+
+    try:
+        for start, end, block_size in radio._ranges:
+            for addr in range(start, end, block_size):
+                _kdc1plus_write_block(radio, addr, block_size)
+                status.cur = addr + block_size
+                radio.status_fn(status)
+    finally:
+        _kdc1plus_exit_programming_mode(radio)
+
+
+def _kdc1plus_decode_tone(val):
+    """Decode a 16-bit LE tone value to (mode, value, polarity).
+
+    0xFFFF        -> ('', None, '')           no tone
+    MSB < 0x80   -> ('Tone', freq_hz, '')     CTCSS: 4-digit LE BCD, freq*10
+    MSB >= 0x80  -> ('DTCS', code, 'N'/'R')  DCS hex-BCD:
+                      MSB bit6=1 -> Reversed, bit6=0 -> Normal
+                      MSB bits[2:0] = hundreds
+                      LSB high nibble = tens, low nibble = units
+    """
+    if val == 0xFFFF:
+        return '', None, ''
+
+    msb = (val >> 8) & 0xFF
+    lsb = val & 0xFF
+
+    if msb >= 0x80:
+        pol = 'R' if (msb & 0x40) else 'N'
+        code = ((msb & 0x07) * 100 +
+                ((lsb >> 4) & 0x0F) * 10 +
+                (lsb & 0x0F))
+        return 'DTCS', code, pol
+    else:
+        bcd = ((msb >> 4) & 0xF) * 1000 + (msb & 0xF) * 100 + \
+              ((lsb >> 4) & 0xF) * 10 + (lsb & 0xF)
+        return 'Tone', bcd / 10.0, ''
+
+
+def _kdc1plus_encode_tone(mode, val, pol):
+    """Encode a tone value to a 16-bit integer for storage."""
+    if mode == '':
+        return 0xFFFF
+    elif mode == 'Tone':
+        bcd_val = int(round(val * 10))
+        d3 = bcd_val // 1000
+        d2 = (bcd_val // 100) % 10
+        d1 = (bcd_val // 10) % 10
+        d0 = bcd_val % 10
+        return ((d3 << 12) | (d2 << 8) | (d1 << 4) | d0)
+    elif mode == 'DTCS':
+        h = val // 100
+        t = (val % 100) // 10
+        u = val % 10
+        msb = (0xC0 if pol == 'R' else 0x80) | h
+        lsb = (t << 4) | u
+        return (msb << 8) | lsb
+    return 0xFFFF
+
+
+@directory.register
+class WLNKDC1Plus(chirp_common.CloneModeRadio):
+    """WLN KD-C1Plus"""
+    VENDOR = "WLN"
+    MODEL = "KD-C1Plus"
+    BAUD_RATE = 9600
+
+    _memsize = 0x03F0
+    _block_size = 0x08
+    _ranges = [(0x0000, 0x03F0, 0x08)]
+    _fileid = [b"SMP558"]
+
+    def get_features(self):
+        rf = chirp_common.RadioFeatures()
+        rf.has_settings = True
+        rf.has_bank = False
+        rf.has_ctone = True
+        rf.has_cross = True
+        rf.has_rx_dtcs = True
+        rf.has_tuning_step = False
+        rf.can_odd_split = True
+        rf.has_name = False
+        rf.valid_skips = ["", "S"]
+        rf.valid_tmodes = ["", "Tone", "TSQL", "DTCS", "Cross"]
+        rf.valid_cross_modes = [
+            "Tone->Tone", "Tone->DTCS", "DTCS->Tone",
+            "->Tone", "->DTCS", "DTCS->", "DTCS->DTCS"]
+        rf.valid_power_levels = KDC1PLUS_POWER_LEVELS
+        rf.valid_duplexes = ["", "-", "+", "split", "off"]
+        rf.valid_modes = ["NFM", "FM"]
+        rf.valid_bands = [(400000000, 470000000)]
+        rf.memory_bounds = (1, 16)
+        rf.valid_tuning_steps = [2.5, 5., 6.25, 10., 12.5, 25.]
+        return rf
+
+    def process_mmap(self):
+        self._memobj = bitwise.parse(KDC1PLUS_MEM_FORMAT, self._mmap)
+
+    def sync_in(self):
+        try:
+            data = _kdc1plus_do_download(self)
+        except errors.RadioError:
+            raise
+        except Exception:
+            LOG.exception("Unexpected error during download")
+            raise errors.RadioError(
+                "Unexpected error communicating with the radio")
+        self._mmap = data
+        self.process_mmap()
+
+    def sync_out(self):
+        try:
+            _kdc1plus_do_upload(self)
+        except errors.RadioError:
+            raise
+        except Exception:
+            LOG.exception("Unexpected error during upload")
+            raise errors.RadioError(
+                "Unexpected error communicating with the radio")
+
+    def get_raw_memory(self, number):
+        return repr(self._memobj.memory[number - 1])
+
+    def _get_tone(self, _mem, mem):
+        tx_mode, tx_val, tx_pol = _kdc1plus_decode_tone(_mem.tx_tone)
+        rx_mode, rx_val, rx_pol = _kdc1plus_decode_tone(_mem.rx_tone)
+
+        if tx_mode == 'Tone':
+            mem.rtone = tx_val
+        elif tx_mode == 'DTCS':
+            mem.dtcs = tx_val
+
+        if rx_mode == 'Tone':
+            mem.ctone = rx_val
+        elif rx_mode == 'DTCS':
+            mem.rx_dtcs = rx_val
+
+        if tx_mode == 'Tone' and not rx_mode:
+            mem.tmode = 'Tone'
+        elif tx_mode == rx_mode == 'Tone' and mem.rtone == mem.ctone:
+            mem.tmode = 'TSQL'
+        elif tx_mode == rx_mode == 'DTCS' and mem.dtcs == mem.rx_dtcs:
+            mem.tmode = 'DTCS'
+            mem.dtcs_polarity = tx_pol + rx_pol
+        elif tx_mode or rx_mode:
+            mem.tmode = 'Cross'
+            mem.cross_mode = '%s->%s' % (tx_mode, rx_mode)
+            if tx_mode == 'DTCS' and rx_mode == 'DTCS':
+                mem.dtcs_polarity = tx_pol + rx_pol
+
+        LOG.debug("KD-C1Plus: got TX %s (%s) RX %s (%s)" % (
+            tx_mode, _mem.tx_tone, rx_mode, _mem.rx_tone))
+
+    def _set_tone(self, mem, _mem):
+        tx_mode = rx_mode = ''
+        tx_tone = rx_tone = 0xFFFF
+
+        if mem.tmode == 'Tone':
+            tx_mode = 'Tone'
+            tx_tone = _kdc1plus_encode_tone('Tone', mem.rtone, '')
+        elif mem.tmode == 'TSQL':
+            tx_mode = rx_mode = 'Tone'
+            tx_tone = rx_tone = _kdc1plus_encode_tone('Tone', mem.ctone, '')
+        elif mem.tmode == 'DTCS':
+            tx_mode = rx_mode = 'DTCS'
+            tx_tone = _kdc1plus_encode_tone(
+                'DTCS', mem.dtcs, mem.dtcs_polarity[0])
+            rx_tone = _kdc1plus_encode_tone(
+                'DTCS', mem.rx_dtcs, mem.dtcs_polarity[1])
+        elif mem.tmode == 'Cross':
+            tx_mode, rx_mode = mem.cross_mode.split('->')
+            if tx_mode == 'Tone':
+                tx_tone = _kdc1plus_encode_tone('Tone', mem.rtone, '')
+            elif tx_mode == 'DTCS':
+                tx_tone = _kdc1plus_encode_tone(
+                    'DTCS', mem.dtcs, mem.dtcs_polarity[0])
+            if rx_mode == 'Tone':
+                rx_tone = _kdc1plus_encode_tone('Tone', mem.ctone, '')
+            elif rx_mode == 'DTCS':
+                rx_tone = _kdc1plus_encode_tone(
+                    'DTCS', mem.rx_dtcs, mem.dtcs_polarity[1])
+
+        _mem.tx_tone = tx_tone
+        _mem.rx_tone = rx_tone
+
+        LOG.debug("KD-C1Plus: set TX %s (0x%04x) RX %s (0x%04x)" % (
+            tx_mode, tx_tone, rx_mode, rx_tone))
+
+    def get_memory(self, number):
+        _mem = self._memobj.memory[number - 1]
+        mem = chirp_common.Memory()
+        mem.number = number
+
+        if _mem.rxfreq.get_raw() == b"\xFF\xFF\xFF\xFF":
+            mem.empty = True
+            return mem
+
+        mem.freq = int(_mem.rxfreq) * 10
+        if mem.freq == 0:
+            mem.empty = True
+            return mem
+
+        if int(_mem.rxfreq) == int(_mem.txfreq):
+            mem.duplex = ""
+            mem.offset = 0
+        elif _mem.txfreq.get_raw() == b"\xFF\xFF\xFF\xFF":
+            mem.duplex = "off"
+            mem.offset = 0
+        else:
+            mem.duplex = "+" if int(_mem.txfreq) > int(_mem.rxfreq) else "-"
+            mem.offset = abs(int(_mem.txfreq) - int(_mem.rxfreq)) * 10
+
+        mem.mode = "NFM" if _mem.narrow else "FM"
+
+        self._get_tone(_mem, mem)
+
+        mem.power = KDC1PLUS_POWER_LEVELS[_mem.highpower]
+
+        mem.skip = "S" if _mem.noscan else ""
+
+        mem.extra = RadioSettingGroup("Extra", "extra")
+
+        rs = RadioSetting("busylock", "Busy Channel Lock",
+                          RadioSettingValueBoolean(not bool(_mem.nobusylock)))
+        rs.set_doc("Prevent transmission when the channel is already in use")
+        mem.extra.append(rs)
+
+        rs = RadioSetting("scramble", "Scramble",
+                          RadioSettingValueBoolean(not bool(_mem.noscramble)))
+        rs.set_doc("Enable analog voice scrambling")
+        mem.extra.append(rs)
+
+        rs = RadioSetting("compander", "Compander",
+                          RadioSettingValueBoolean(not bool(_mem.nocompander)))
+        rs.set_doc("Enable compander for improved audio clarity and range")
+        mem.extra.append(rs)
+
+        rs = RadioSetting("speccode", "Spec Code",
+                          RadioSettingValueBoolean(not bool(_mem.speccode)))
+        rs.set_doc("Enable special code squelch")
+        mem.extra.append(rs)
+
+        return mem
+
+    def set_memory(self, mem):
+        _mem = self._memobj.memory[mem.number - 1]
+
+        if mem.empty:
+            _mem.set_raw(b"\xFF" * 16)
+            return
+
+        _mem.set_raw(b"\x00" * 16)
+
+        _mem.rxfreq = mem.freq // 10
+
+        if mem.duplex == "off":
+            _mem.txfreq.fill_raw(b"\xFF")
+        elif mem.duplex == "split":
+            _mem.txfreq = mem.offset // 10
+        elif mem.duplex == "+":
+            _mem.txfreq = (mem.freq + mem.offset) // 10
+        elif mem.duplex == "-":
+            _mem.txfreq = (mem.freq - mem.offset) // 10
+        else:
+            _mem.txfreq = mem.freq // 10
+
+        _mem.narrow = mem.mode == "NFM"
+
+        self._set_tone(mem, _mem)
+
+        _mem.highpower = mem.power == KDC1PLUS_POWER_LEVELS[1]
+        _mem.noscan = mem.skip == "S"
+
+        # Preserved/default flag states
+        _mem.unknown1 = 1       # must remain set
+        _mem.nobusylock = 1     # default: no busy lock
+        _mem.noscramble = 1     # default: no scramble
+        _mem.nocompander = 1    # default: no compander
+        _mem.speccode = 0       # default: spec code on
+
+        for setting in mem.extra:
+            name = setting.get_name()
+            val = bool(setting.value)
+            if name == "busylock":
+                _mem.nobusylock = 0 if val else 1
+            elif name == "scramble":
+                _mem.noscramble = 0 if val else 1
+            elif name == "compander":
+                _mem.nocompander = 0 if val else 1
+            elif name == "speccode":
+                _mem.speccode = 0 if val else 1
+
+        # Replicate OEM CPS shadow bytes: txfreq bytes [1:4]
+        txraw = _mem.txfreq.get_raw()
+        if txraw != b"\xFF\xFF\xFF\xFF":
+            for i in range(3):
+                _mem.shadowfreq[i] = txraw[i + 1]
+
+    def get_settings(self):
+        _s = self._memobj.settings
+        basic = RadioSettingGroup("basic", "Basic Settings")
+        top = RadioSettings(basic)
+
+        rs = RadioSetting("squelch", "Squelch Level",
+                          RadioSettingValueInteger(
+                              0, 9, _kdc1plus_clamp(_s.squelch, 0, 9)))
+        rs.set_doc("Squelch threshold (0 = open squelch, 9 = tightest)")
+        basic.append(rs)
+
+        rs = RadioSetting("tot", "Time Out Timer",
+                          _kdc1plus_list_setting(
+                              KDC1PLUS_TOT_LIST, _s.tot, "tot"))
+        rs.set_doc("Maximum continuous TX time before automatic cutoff")
+        basic.append(rs)
+
+        rs = RadioSetting("scanmode", "Scan Mode",
+                          _kdc1plus_list_setting(
+                              KDC1PLUS_SCANMODE_LIST,
+                              _s.scanmode,
+                              "scanmode"))
+        rs.set_doc("Carrier: resume scan when signal drops. "
+                   "Time: resume scan after a fixed delay")
+        basic.append(rs)
+
+        rs = RadioSetting("batterysave", "Battery Save",
+                          RadioSettingValueBoolean(bool(_s.batterysave)))
+        rs.set_doc("Reduce power consumption when idle")
+        basic.append(rs)
+
+        rs = RadioSetting("voice", "Voice Annunciation",
+                          _kdc1plus_list_setting(
+                              KDC1PLUS_VOICE_LIST, _s.voice, "voice"))
+        rs.set_doc("Language for audio announcements")
+        basic.append(rs)
+
+        rs = RadioSetting("sidekey2", "Side Key 2 (Long)",
+                          _kdc1plus_list_setting(
+                              KDC1PLUS_SIDEKEY2_LIST,
+                              _s.sidekey2,
+                              "sidekey2"))
+        rs.set_doc("Function assigned to a long press of side key 2")
+        basic.append(rs)
+
+        rs = RadioSetting("vox", "VOX",
+                          RadioSettingValueBoolean(bool(_s.vox)))
+        rs.set_doc("Enable voice-activated transmit")
+        basic.append(rs)
+
+        rs = RadioSetting("voxlevel", "VOX Level",
+                          RadioSettingValueInteger(
+                              0, 9, _kdc1plus_clamp(_s.voxlevel, 0, 9)))
+        rs.set_doc("VOX trigger sensitivity (0 = lowest, 9 = most sensitive)")
+        basic.append(rs)
+
+        rs = RadioSetting("voxdelay", "VOX Delay (s)",
+                          _kdc1plus_list_setting(
+                              KDC1PLUS_VOXDELAY_LIST,
+                              _s.voxdelay,
+                              "voxdelay"))
+        rs.set_doc(
+            "Seconds to wait after voice stops before returning to receive")
+        basic.append(rs)
+
+        return top
+
+    def set_settings(self, settings):
+        _s = self._memobj.settings
+        for element in settings:
+            if not isinstance(element, RadioSetting):
+                self.set_settings(element)
+                continue
+            try:
+                name = element.get_name()
+                if name == "squelch":
+                    _s.squelch = int(element.value)
+                elif name == "tot":
+                    _s.tot = KDC1PLUS_TOT_LIST.index(str(element.value))
+                elif name == "scanmode":
+                    _s.scanmode = KDC1PLUS_SCANMODE_LIST.index(
+                        str(element.value))
+                elif name == "batterysave":
+                    _s.batterysave = bool(element.value)
+                elif name == "voice":
+                    _s.voice = KDC1PLUS_VOICE_LIST.index(str(element.value))
+                elif name == "sidekey2":
+                    _s.sidekey2 = KDC1PLUS_SIDEKEY2_LIST.index(
+                        str(element.value))
+                elif name == "vox":
+                    _s.vox = bool(element.value)
+                elif name == "voxlevel":
+                    _s.voxlevel = int(element.value)
+                elif name == "voxdelay":
+                    _s.voxdelay = KDC1PLUS_VOXDELAY_LIST.index(
+                        str(element.value))
+                else:
+                    LOG.debug("KD-C1Plus: unknown setting %s" % name)
+            except Exception:
+                LOG.debug("KD-C1Plus: failed to set %s" % element.get_name())
+                raise
+
+    @classmethod
+    def match_model(cls, filedata, filename):
+        # CHIRP image is _memsize bytes; ident string at EEPROM 0x03D0
+        if len(filedata) != cls._memsize:
+            return False
+        return filedata[0x03D0:0x03D6] == b"SMP558"
